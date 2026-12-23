@@ -12,6 +12,7 @@ package Plugins::PodcastCache::Cache;
 # Deliberately free of Slim:: modules so it can be tested without LMS. Paths it returns
 # are UTF-8 bytes, ready for open(), -e and friends.
 
+use Errno ();
 use strict;
 
 use Digest::MD5 qw(md5_hex);
@@ -389,10 +390,22 @@ sub _writeJson {
 	return rename($tmp, $file);
 }
 
+# Open a file to read. On NFS, the first open after another process or an earlier rename
+# replaced the file can fail with ESTALE; that failure refreshes the client, so try again.
+sub openFresh {
+	my $file = shift;
+
+	for (1 .. 3) {
+		return $_[0] if open($_[0], '<', $file);
+		last unless $!{ESTALE};
+	}
+	return;
+}
+
 sub _readJson {
 	my $file = shift;
 
-	open(my $fh, '<', $file) or return;
+	openFresh($file, my $fh) or return;
 	local $/;
 	my $data = eval { $json->decode(<$fh>) };
 	close $fh;

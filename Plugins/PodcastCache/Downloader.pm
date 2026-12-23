@@ -47,6 +47,7 @@ use Plugins::PodcastCache::Plan qw(PLAY NEWEST FIRST BACKFILL);
 use Plugins::PodcastCache::Status;
 
 use constant POLL_SECS      => 1;
+use constant STATUS_RETRIES => 5;     # looks for the final status after the process ends
 use constant BUSY_RECHECK   => 60;     # while streams are using the connection
 use constant STREAM_SHARE   => 0.2;    # background waits if streams use more than this share
 use constant MAX_THROTTLES  => 5;      # re-queues of one job after the server throttles it
@@ -258,6 +259,13 @@ sub _poll {
 		return;
 	}
 
+	# On NFS, the first read after the script replaces its status file can fail with "Stale
+	# file handle" (or show the previous one) although the download finished: look again.
+	if (!($status && ($status->{state} || '') =~ /^(?:complete|failed)$/) && ++$job->{unread} <= STATUS_RETRIES) {
+		Slim::Utils::Timers::setTimer(undef, time() + POLL_SECS, \&_poll);
+		return;
+	}
+
 	$active = undef;
 
 	# the process has ended and we've read how: the status file has served its purpose
@@ -280,7 +288,7 @@ sub _poll {
 		$partial{expectedSize} = $status->{expected} if $status && $status->{expected};
 		$cache->record($job->{path}, $job->{episode}, %partial);
 
-		delete @$job{qw(proc path progress preempted)};
+		delete @$job{qw(proc path progress preempted unread)};
 		push @queue, $job;
 		Plugins::PodcastCache::Status->info(sprintf('Paused "%s" to download an episode being played', $title));
 	}
@@ -311,9 +319,10 @@ sub _poll {
 		my $error = $status ? ($status->{error} || 'failed') : 'the download process ended without a status';
 
 		# the server's doing (an HTTP error, network trouble) counts against it; ours doesn't
-		if (!($status && $status->{local})) {
-			hosts()->finished($_, code => ($status && $status->{httpCode}) || 0,
-				retryAfter => $status && $status->{retryAfter}) for _hostsFor($job);
+		# (and with no status at all, we can't blame the server)
+		if ($status && !$status->{local}) {
+			hosts()->finished($_, code => $status->{httpCode} || 0,
+				retryAfter => $status->{retryAfter}) for _hostsFor($job);
 			_saveHosts();
 		}
 
@@ -342,7 +351,7 @@ sub _poll {
 
 		if ($status && $status->{throttled} && $job->{priority} != PLAY && ++$job->{throttles} <= MAX_THROTTLES) {
 			# the server asked us to slow down: try again when it's ready (Hosts knows when)
-			delete @$job{qw(proc path progress)};
+			delete @$job{qw(proc path progress unread)};
 			push @queue, $job;
 			Plugins::PodcastCache::Status->warn(sprintf('"%s": %s; will try again after %s',
 				$title, $error, _hhmm(_readyAt($job))));
@@ -396,7 +405,7 @@ sub _hhmm {
 sub _readStatus {
 	my $file = shift;
 
-	open(my $fh, '<', $file) or return;
+	Plugins::PodcastCache::Cache::openFresh($file, my $fh) or return;
 	local $/;
 	my $data = eval { decode_json(<$fh>) };
 	close $fh;
